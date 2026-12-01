@@ -323,6 +323,196 @@ new (function () {
     return null
   }
 
+  // The three ways an inline <tspan>'s dx / dy can place its letters:
+  // - 'advance': added after the natural advance of the letters before it,
+  //   as SVG lays dx / dy out, so the first letter stays on the anchor and
+  //   only the run and what follows it move.
+  // - 'gap': the run's start is placed at exactly the offset from the first
+  //   letter, so the offset is the gap between the two, its natural advance
+  //   replaced rather than extended.
+  // - 'item': the whole text moves by the offset, anchor point included.
+  const tspanOffsetModes = { advance: true, gap: true, item: true }
+
+  // Reads the first number of an SVG length list, as dx / dy can carry one
+  // per glyph, and returns 0 without one or on a plain text node:
+  function getOffset(node, name) {
+    if (!node || node.nodeType !== 1) return 0
+    const value = SvgElement.get(node, name)
+    return value == null ? 0 : parseLength(value)
+  }
+
+  // Normalizes the white space of a text node as SVG does: white space that
+  // contains a line break is formatting (the indentation between elements)
+  // and is removed entirely; runs of the remaining space collapse to one, so
+  // the space between words, including the one before a <tspan>, stays:
+  function normalizeText(value) {
+    return value
+      .replace(/\s*\n\s*/g, '')
+      .replace(/[ \t\f]+/g, ' ')
+  }
+
+  // Imports a single-line <text> with its inline <tspan> runs, keeping each
+  // run's own styles and its dx / dy placement. How the offsets place the
+  // letters depends on options.tspanOffset, see tspanOffsetModes. The run
+  // styles and the offset geometry are applied in applyPendingTspans(),
+  // after the <text>'s own attributes, so the font metrics and the run
+  // styles they depend on are already in place:
+  function importInlineText(node, options) {
+    const mode = tspanOffsetModes[options.tspanOffset]
+      ? options.tspanOffset
+      : 'advance'
+    // The <text>'s own dx / dy moves its anchor, as it did before inline
+    // <tspan> offsets were supported:
+    const text = new PointText(
+      getPoint(node).add(getPoint(node, 'dx', 'dy'))
+    )
+    // One entry per run, in reading order: the <text>'s own direct text and
+    // each <tspan> (nested ones included), skipping empty ones. Reading
+    // node.textContent would include the nested tspans' letters too, so each
+    // part only takes the text directly in its own node:
+    const parts = []
+
+    // The text directly in a node, excluding what its child elements hold,
+    // so a <tspan> nested in another doesn't count its letters twice:
+    function directText(node) {
+      let text = ''
+      Base.each(node.childNodes, function (child) {
+        if (child.nodeType === 3) text += child.textContent
+      })
+      return text
+    }
+
+    function addPart(partNode, isSpan, content) {
+      content = normalizeText(content)
+      if (content)
+        parts.push({
+          node: partNode,
+          isSpan: isSpan,
+          content: content,
+          dx: getOffset(partNode, 'dx'),
+          dy: getOffset(partNode, 'dy')
+        })
+    }
+
+    // Walks the <text> in reading order. A <tspan> contributes its own
+    // direct text as one part, then descends into its child <tspan>s; the
+    // text nodes of the <text> itself are parts on their own:
+    function walk(container, isRoot) {
+      Base.each(container.childNodes, function (child) {
+        if (child.nodeType === 3) {
+          if (isRoot) addPart(child, false, child.textContent)
+        } else if (child.nodeType === 1 && /^tspan$/i.test(child.nodeName)) {
+          addPart(child, true, directText(child))
+          walk(child, false)
+        }
+      })
+    }
+    walk(node, true)
+
+    text.setContent(parts.map(part => part.content).join(''))
+
+    // Offsets that move the whole item through its matrix rather than the
+    // runs relative to each other. 'item' moves everything, anchor included;
+    // an offset on the very first run has no letter before it to take the
+    // kerning, so it moves the item too. These aren't written back as tspan
+    // dx / dy, which would move the letters a second time on re-import:
+    let matrixDx = 0
+    let matrixDy = 0
+    let start = 0
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]
+      part.start = start
+      part.end = start + part.content.length
+      // Only elements (<tspan>) carry own styles to apply; the <text>'s
+      // direct text nodes inherit the item's own attributes:
+      part.styles = part.isSpan
+        ? {
+            node: DomElement.getStyles(part.node) || {},
+            parent: DomElement.getStyles(node) || {}
+          }
+        : null
+      if (part.isSpan && (mode === 'item' || i === 0)) {
+        part.matrixBaked = true
+        matrixDx += part.dx
+        matrixDy += part.dy
+      }
+      start = part.end
+    }
+    if (matrixDx || matrixDy) text.translate(matrixDx, matrixDy)
+    text._pendingTspans = { mode: mode, parts: parts }
+    return text
+  }
+
+  // Applies the inline <tspan> runs' own styles and their dx / dy geometry
+  // to the text, after the <text>'s own attributes. Runs' own styles win
+  // over the inherited ones, and the font metrics now match the item's:
+  function applyPendingTspans(text, options) {
+    const pending = text._pendingTspans
+    if (!pending) return
+    delete text._pendingTspans
+    const parts = pending.parts
+    const mode = pending.mode
+    // The raw offsets of each run, keyed by where it starts in the content,
+    // kept for the export to write the same numbers back. Offsets baked into
+    // the item matrix stay out, so they aren't applied twice:
+    const spanOffsets = {}
+    // SVG's dy accumulates from one <tspan> to the next, while Paper shifts
+    // each run's letters from the line's common baseline:
+    let cumulativeDy = 0
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]
+      if (!part.isSpan) continue
+      const run = text.range(part.start, part.end)
+      applyRunStyles(run, part.node, part.styles, options)
+      if (part.matrixBaked) continue
+      if (part.dx || part.dy) {
+        const offset = {}
+        if (part.dx) offset.dx = part.dx
+        if (part.dy) offset.dy = part.dy
+        spanOffsets[part.start] = offset
+      }
+      if (mode === 'item') continue
+      if (part.dx) {
+        // Kerning adds space after the letter it is set on, so put it on
+        // the last letter before this run. Measure that run's natural width
+        // with the styles now applied: 'advance' adds the offset after it,
+        // 'gap' replaces the advance with the offset:
+        const prevWidth = text._measure(
+          parts[i - 1].start,
+          part.start,
+          'ltr'
+        ).width
+        const extra = mode === 'gap' ? part.dx - prevWidth : part.dx
+        text.range(part.start - 1, part.start).letterKerning = (
+          extra /
+          text.fontSize *
+          1000
+        )
+      }
+      if (part.dy) {
+        cumulativeDy += part.dy
+        // Baseline shift moves the run's own letters up, against SVG's
+        // downward dy:
+        run.baselineShift = -cumulativeDy
+      }
+    }
+    if (Object.keys(spanOffsets).length)
+      text._data = { tspanOffsets: spanOffsets }
+  }
+
+  // Applies the SVG presentation attributes and inline styles of a <tspan>
+  // to the run that holds its letters:
+  function applyRunStyles(run, node, styles, options) {
+    Base.each(SvgStyles, function (entry) {
+      const value = getAttribute(node, entry.attribute, styles)
+      if (value !== undefined)
+        run[entry.set](
+          convertValue(value, entry.type, entry.fromSVG, options)
+        )
+    })
+  }
+
   // NOTE: All importers are lowercase, since jsdom is using uppercase
   // nodeNames still.
   const importers = {
@@ -486,26 +676,31 @@ new (function () {
       )
     },
 
-    'text': function (node) {
-      const text = new PointText(
-        getPoint(node).add(
-          getPoint(node, 'dx', 'dy')
-        )
-      )
-      // Lines are placed in <tspan> elements with their own y, as
-      // exported by Paper.js and other editors:
-      const lines = Base.each(
+    'text': function (node, type, options) {
+      // Lines are placed in <tspan> elements with their own y, as exported
+      // by Paper.js and other editors. Inline <tspan> elements (without a
+      // y of their own) keep a run's own styles (e.g. its fill) and its
+      // dx / dy offsets, see importInlineText():
+      const lineNodes = Base.each(
         node.childNodes,
         function (child) {
           if (/^tspan$/i.test(child.nodeName) && child.hasAttribute('y'))
-            this.push(child.textContent.trim())
+            this.push(child)
         },
         []
       )
-      text.setContent(
-        lines.length > 1 ? lines.join('\n') : node.textContent.trim()
-      )
-      return text
+      if (lineNodes.length > 1) {
+        const text = new PointText(getPoint(node))
+        text.setContent(
+          lineNodes
+            .map(function (child) {
+              return child.textContent.trim()
+            })
+            .join('\n')
+        )
+        return text
+      }
+      return importInlineText(node, options)
     },
 
     // https://www.w3.org/TR/SVG/struct.html#SwitchElement
@@ -1044,8 +1239,15 @@ new (function () {
         // importGroup() applies them itself, see there for why:
         if (isElement && importer !== importGroup)
           item = applyAttributes(item, node, options, isRoot)
+        // Now that the <text>'s own attributes are on the item, give its
+        // inline <tspan> runs their own styles, which inherit first but
+        // override the text where they set them:
+        if (isElement && item instanceof PointText)
+          applyPendingTspans(item, options)
         const data = isElement && getData(node)
-        if (data) item._data = data
+        // Merge with any data the importer itself set (e.g. the inline
+        // <tspan> offsets), rather than replacing it:
+        if (data) item._data = Base.set(item._data || {}, data)
         // Support processItem callback, to provide mechanism to handle
         // special attributes (e.g. inkscape:transform-center). Skip
         // #document nodes, as their item is their root element's:

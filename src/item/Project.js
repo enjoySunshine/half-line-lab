@@ -1012,6 +1012,13 @@ const Project = PaperScopeItem.extend(
      * @option [options.applyMatrix={@link PaperScope#settings}.applyMatrix]
      *     {Boolean} whether the imported items should have their transformation
      *     matrices applied to their contents or not
+     * @option [options.tspanOffset='advance'] {String} how an inline
+     *     `<tspan>`'s `dx` / `dy` places its letters in a single-line
+     *     `<text>`: `'advance'` adds the offset after the natural advance of
+     *     the letters before it, as SVG lays it out; `'gap'` treats it as the
+     *     empty gap between the two runs, replacing that advance; `'item'`
+     *     moves the whole text by it, anchor point included. The raw `dx` /
+     *     `dy` are kept and exported unchanged in all three modes.
      * @option [options.processItem] {Function} the function to process the
      *     item made for each imported SVG element, receiving an object with
      *     the `item` and its `node`: It can read attributes that Paper.js

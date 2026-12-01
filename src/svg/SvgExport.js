@@ -511,30 +511,68 @@ new (function () {
     }
 
     // The line's content, in <tspan> elements for runs of mixed styles,
-    // or as text, if they share them all:
+    // or as text, if they share them all. Runs with a recorded inline
+    // <tspan> offset (see SvgImport's importInlineText()) always get their
+    // own element, with the same dx / dy written back:
     function addRuns(parent, line) {
       let i
       let l
 
-      const pieces = line.pieces
-      const runs = []
-      for (i = 0, l = pieces.length; i < l; i++) {
-        const piece = pieces[i]
-        const last = runs[runs.length - 1]
-        if (last && last.style.equals(piece.style)) {
-          last.content += piece.content
-        } else {
-          runs.push({ content: piece.content, style: piece.style })
-        }
-      }
+      const offsets = item._data && item._data.tspanOffsets
+      const hasOffsets = !!(
+        offsets &&
+        story._getRuns().some(function (run) {
+          return run.start in offsets
+        })
+      )
+      // With recorded offsets, group by the story's runs, since manual
+      // kerning breaks the layout into per-letter pieces whose boundaries
+      // don't match the <tspan> elements. Otherwise group equal styles, as
+      // the layout pieces present them:
+      const runs = hasOffsets
+        ? story._getRuns().map(function (run) {
+            return {
+              content: story._content.slice(run.start, run.end),
+              style: run.style,
+              start: run.start,
+              end: run.end
+            }
+          })
+        : (function () {
+            const grouped = []
+            const pieces = line.pieces
+            for (i = 0, l = pieces.length; i < l; i++) {
+              const piece = pieces[i]
+              const last = grouped[grouped.length - 1]
+              if (last && last.style.equals(piece.style)) {
+                last.content += piece.content
+                last.end = piece.end
+              } else {
+                grouped.push({
+                  content: piece.content,
+                  style: piece.style,
+                  start: piece.start,
+                  end: piece.end
+                })
+              }
+            }
+            return grouped
+          })()
       const isMixed = runs.some(function (run) {
         return createSpan(null, run.style, null, false).attributes.length > 0
       })
-      if (isMixed) {
+      if (isMixed || hasOffsets) {
         for (i = 0, l = runs.length; i < l; i++) {
-          parent.appendChild(
-            createSpan(runs[i].content, runs[i].style, null, false)
-          )
+          const run = runs[i]
+          const span = createSpan(run.content, run.style, null, false)
+          // The first run stays directly in the text flow; every run that
+          // an inline <tspan> offset places carries its own dx / dy:
+          const offset = offsets && offsets[run.start]
+          if (offset) {
+            if (offset.dx) span.setAttribute('dx', formatter.number(offset.dx))
+            if (offset.dy) span.setAttribute('dy', formatter.number(offset.dy))
+          }
+          parent.appendChild(span)
         }
       } else {
         parent.textContent = runs
